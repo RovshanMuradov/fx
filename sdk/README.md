@@ -60,6 +60,7 @@ agent.session(sessionId).prompt("Start with the schema.");
 - **Retries are safe.** Give a prompt or a steer a `messageId`, and a repeated request with the same id runs nothing new. A repeated prompt follows the original turn. Once that turn has started, the repeat's `result` and the `turn_end` line of its `readable` have `repeated: true`. A repeat sent while the turn still waits to start, behind another turn or before its start is stored, follows the same turn without `repeated`: until the turn starts, libfx can't tell an earlier send that queued the prompt from one that failed after storing it. One id names one input, so a steer that reuses a prompt's id is rejected with `FX_MESSAGE_ID_IN_USE`. A steer's `user_message` event carries its id as `id` where it joined a turn.
 - **Inputs have a size limit.** A prompt or steer whose input, with the session's `context` and settings, comes to more than 8 MiB of JSON is rejected with `FX_INPUT_TOO_LARGE` before anything is stored. The model can't take a larger one.
 - **A closed agent takes no more calls.** Once `agent.close()` is called, the agent and its sessions throw or reject with an error whose message contains "agent is closed" (`createFxAgent()`'s reads "fx agent is closed"), so an old session object can't start a turn, steer or cancel one, or read the session, even when another agent now runs it. A handler from `agent.wakeHandler()` rejects the same way when it's called. `agent.handOff()` and another `agent.close()` resolve, since the agent has nothing left to let go.
+- **Close agents before removing a local store.** A running turn can still write to the `local()` directory while you remove it. Call `await agent.close()` on each agent that uses the directory first.
 - **A refused prompt is never stored.** `prompt()` checks a prompt as the engine's `prompt()` does and throws a `TypeError` or `RangeError` for one libfx would refuse, such as an empty prompt, base64 that isn't canonical, an image whose bytes aren't its type, or more than 8 images. A prompt whose `signal` aborts before libfx sends it isn't stored either, and its turn ends `cancelled`.
 
 Each conversation can bring its own settings, which apply to the turns that session object starts:
@@ -104,7 +105,13 @@ export async function GET(request) {
 }
 ```
 
-Each line is one JSON object with a `type`: the model's events, such as `text_delta` and `tool_start`, and the turn's own, `turn_start` (which carries the `sessionId`), `turn_end`, `turn_resume` and `turn_yield`. Lines from `session.stream()` carry a `cursor`. Store the last one you read and pass it back to resume after it. The `FxStreamLine` type lists every field.
+Each line is one JSON object with a `type`: the model's events, such as `text_delta` and `tool_start`, and the turn's own, `turn_start`, `turn_end`, `turn_resume`, and `turn_yield`. Lines from `session.stream()` carry a `cursor`. Store the last one you read and pass it back to resume after it. The `FxStreamLine` type lists every field.
+
+`turn_start` carries the `sessionId` and the prompt text in `input`. For a block prompt, libfx joins the text blocks with newlines and skips images and resources. It omits `input` if the prompt has no text blocks.
+
+`tool_start` includes the call's `input` when available and its JSON fits in 64 KiB. For larger inputs, it carries `inputTruncated: true` and `inputPreview`, a UTF-8 prefix that can end mid-token and may be invalid JSON. Use the preview only to show progress. Never approve a call from the preview. A host tool receives the complete input in `execute`.
+
+`tool_end.content` can be absent. For ordinary results, it shows up to 200 bytes of output after libfx strips terminal escapes. Shell previews can also include a notice and a cut marker. Permission denials and calls held for review keep their full error text. A notice replaces binary or invalid UTF-8 output. If you need the full result, save it in your host tool.
 
 ## Durability
 
@@ -225,6 +232,8 @@ Each call's `executionId` stays the same when it runs again. Pass it to the serv
 
 A tool marked `idempotent: true` without `writes: true` starts as soon as the model asks for it, while libfx stores the call. If the process dies before the call is stored, the model asks again and the call gets a new `executionId`, which is harmless for a lookup. Every other tool starts only once its call is stored, so its `executionId` never changes.
 
+A deadline or the time limit on `agent.handOff({ within })` can interrupt a host tool. The same rules apply when the turn resumes. After 3 consecutive cutoffs of the same step, libfx skips even idempotent calls left unfinished and tells the model they may have partly run. These cutoffs don't count toward the engine's crash limit.
+
 ### Your own store
 
 `world()` from `libfx/durable-world` keeps sessions in a [Workflow World](https://workflow-sdk.dev/worlds) you create, such as Workflow's Postgres World:
@@ -284,6 +293,12 @@ Validate the input and authorize the action inside `execute`. libfx orders the c
 On the native backend, calls to idempotent tools from one model response run at the same time, up to 16 at once. A tool that isn't idempotent runs alone, and so does one marked `writes: true`. Mark a tool `writes: false` to let it overlap with others anyway. On WebAssembly, calls run one after another.
 
 `tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` for AI Gateway's web search, which runs at the provider instead of in your code.
+
+### Permissions
+
+Authorize host tools inside `execute`. The `onPermission` callback only handles `session/request_permission` requests from the core. `createFxAgent()` forwards the callback to each session's engine. You can also pass it directly to `createFxEngine()`.
+
+The callback receives `{ sessionId, toolCall, options }`. Review the exact action before returning an `optionId` from `options`. If you can't verify the action or the decision, return `undefined` to cancel. The callback can return a promise. A missing callback, a thrown error, or a rejected promise cancels the request. The engine discards answers that arrive after the turn ends.
 
 ### MCP and skills
 
@@ -464,6 +479,10 @@ A session stores each prompt as JSON before it runs, so a session prompt takes i
 
 `onEvent` receives diagnostics apart from the model's output: request timing and retries, and session events such as `session.deadline` when a turn stops for a function's time limit, and `session.handoff` when `handOff()` cuts one off at its bound. The `FxAgentEvent` type lists them all.
 
+Engine events carry `sessionId`. If you supply an ID, the engine uses it from the first event. Otherwise, `sessionId` is `null` until the core assigns an ID.
+
+During a turn, `transport.*` events count attempts from 1 across all requests, including catalog reads, model requests, and retries. Outside a turn, each request starts at 1. `transport.retry` pairs the failed `attempt` with `nextAttempt`. `transport.activity` reports the attempt whose response is streaming.
+
 ## Observe semantic execution
 
 Pass `observe` to `createFxAgent()` or `createFxEngine()` to observe semantic execution on both native and Wasm backends. `hooks` is the old name of this option and still works; it is deprecated. Your host owns span topology, naming, redaction, and export. libfx doesn't load a tracing library.
@@ -494,6 +513,10 @@ MCP events include the configured server, original remote tool name, and owning 
 Host tools receive `context.observation` when observe is enabled. Wrap host-owned approvals or questions with `observation.wait(request, effect)`; the effect still owns the decision, response, cancellation, and error. For a host-created child engine, pass `observe: context.observation.childObserve()` to retain the parent tool relationship. These helpers are optional, and neither requires a tracing library. Native review, vision, title, and compaction calls use the model event family with an explicit purpose; tool-owned model calls include `parentCallId`.
 
 Always call the host effect when `context.observation` is absent too. Turning observe off must not skip an approval or question; the observer doesn't make permission decisions.
+
+`observation.wait()` reports a host tool's wait without saving the question or decision. If the process dies during the wait, there's no `wait.end` event. On resume, libfx skips an unfinished `idempotent: false` call. If libfx reruns a stored call, your tool can use its `executionId` to look up a saved decision for that action. Only mark a tool idempotent if it's safe to repeat.
+
+When a deadline or a bounded handoff interrupts the call, libfx aborts the tool's `signal` and reports a pending wait as `cancelled`. Have your effect dismiss the prompt on abort. See [Tools that change things](#tools-that-change-things) for the limit on repeated cutoffs.
 
 JavaScript host-tool callbacks apply to the engine's own root session, not native descendant sessions. Descendant observation metadata doesn't authorize a cross-session host-tool request. A host-created child engine has its own root session and can pass `childObserve()` as its `observe` option for lineage.
 

@@ -294,7 +294,7 @@ export interface FxCheckpointMeta {
 }
 
 /** A runtime diagnostic an engine passes to `onEvent`, separate from model output. */
-export type FxEngineEvent = FxEventBase & (
+export type FxEngineEvent = FxEventBase & { sessionId?: string | null } & (
   | { type: "runtime.start" }
   | { type: "runtime.ready" }
   | { type: "runtime.exit"; code: number }
@@ -392,6 +392,28 @@ export interface FxObserve {
 
 /** @deprecated Use `FxObserve`. `hooks` is the old name of the `observe` option. */
 export type FxHooks = FxObserve;
+
+export interface FxPermissionOption {
+  optionId: string;
+  name: string;
+  kind: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+}
+
+export interface FxPermissionToolCall {
+  toolCallId: string;
+  title: string;
+  name?: string;
+  kind: string;
+  status: string;
+  content?: readonly unknown[];
+  rawInput?: unknown;
+}
+
+export interface FxPermissionRequest {
+  sessionId: string;
+  toolCall: FxPermissionToolCall;
+  options: readonly FxPermissionOption[];
+}
 
 /** An authoritative model call identity, with no provider replay or credentials. */
 export interface FxHookToolCall {
@@ -516,6 +538,7 @@ export interface FxSharedOptions<Event> {
   resizeImage?: (image: { bytes: Uint8Array; mimeType: string }) => FxResizedImage | Promise<FxResizedImage>;
   /** Trusted host configuration: the canonical Gateway or an explicit loopback HTTP URL. */
   gatewayChatUrl?: string;
+  onPermission?: (request: FxPermissionRequest) => string | null | undefined | Promise<string | null | undefined>;
   /** Receives runtime diagnostics separately from model output. */
   onEvent?: (event: Event) => void;
 }

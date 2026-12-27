@@ -1267,6 +1267,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const pending = new Map();
   let nextId = 1;
   let sessionId = null;
+  const requestedSessionId = options.sessionId ?? null;
   const hookScopes = new Map();
   // Observation never participates in effects, journal barriers, or retries.
   // Contain both throws and rejected promises, including an error handler's.
@@ -1532,7 +1533,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (journalFailure) throw journalFailure;
   }
   const emit = (type, detail = {}) => {
-    try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
+    try { options.onEvent?.({ type, timestamp: performance.now(), sessionId: sessionId ?? requestedSessionId, ...detail }); } catch {}
   };
   // A checkpoint saved by another libfx, with other tools, or for another
   // model still restores; the host hears what changed.
@@ -1942,7 +1943,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     });
 
     const loaded = persistence ? await loadPersistence(persistence) : null;
-    const requestedSessionId = options.sessionId ?? null;
     const sessionResult = await request("libfx/new", {
       ...(requestedSessionId === null ? {} : { sessionId: requestedSessionId }),
       ...(options.hooks ? { hooks: { captureContent: options.hooks.captureContent === true } } : {}),
